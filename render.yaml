@@ -1,5 +1,17 @@
-envVarGroups:
-  - name: weave-shared
+# One service: `python app.py` runs the API and the worker that drives Weave in the same process.
+services:
+  - type: web
+    name: weave-api
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    # Run exactly one instance: the worker drives a single Weave browser session.
+    numInstances: 1
+    disk:
+      name: weave-browser-profile
+      mountPath: /data
+      sizeGB: 1
     envVars:
       - key: ENVIRONMENT
         value: production
@@ -9,33 +21,10 @@ envVarGroups:
         value: America/New_York
       - key: BUSINESS_NAME
         value: MD Primary Care Inc.
-
-services:
-  - type: web
-    name: weave-api
-    runtime: docker
-    plan: starter
-    dockerfilePath: ./Dockerfile
-    healthCheckPath: /api/v1/health
-    envVars:
-      - fromGroup: weave-shared
       - key: API_KEY
         generateValue: true
       - key: CORS_ORIGINS
         sync: false
-
-  - type: worker
-    name: weave-worker
-    runtime: docker
-    plan: starter
-    dockerfilePath: ./Dockerfile
-    dockerCommand: python -m worker
-    disk:
-      name: weave-browser-profile
-      mountPath: /data
-      sizeGB: 1
-    envVars:
-      - fromGroup: weave-shared
       - key: WEAVE_EMAIL
         sync: false
       - key: WEAVE_PASSWORD

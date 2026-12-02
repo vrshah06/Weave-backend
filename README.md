@@ -9,7 +9,7 @@ CSV ──▶ API (/api/v1) ──▶ MongoDB ◀── Worker ──▶ Weave (
 ```
 
 - **API** (`app.py`): FastAPI. Imports CSVs, lists appointments, queues runs, streams run progress. Never touches the browser.
-- **Worker** (`python -m worker`): claims queued runs one at a time, drives Weave, and writes results, logs and failure screenshots to MongoDB. Exactly one worker holds the browser lock at a time.
+- **Worker** (started by `python app.py`, in the same process as the API): claims queued runs one at a time, drives Weave, and writes results, logs and failure screenshots to MongoDB. Exactly one worker holds the browser lock at a time.
 
 ## How it behaves
 
@@ -33,7 +33,7 @@ Run statuses: `QUEUED`, `RUNNING`, `COMPLETED`, `STOPPED`, `CANCELLED`, `FAILED`
 
 ```
 app.py                    API entry point
-worker/                   python -m worker: loop, run executor, crash recovery, per-run logger
+worker/                   in-process worker: loop, run executor, crash recovery, per-run logger
 automation/               driver.py (interface), weave_driver.py (Playwright), weave_selectors.py (verified selectors)
 routes/                   /api/v1 endpoint declarations
 controllers/              request/response mapping, SSE stream
@@ -54,8 +54,7 @@ pip install -r requirements-dev.txt
 python -m playwright install chromium
 cp .env.example .env          # set MONGODB_URI, API_KEY, WEAVE_EMAIL, WEAVE_PASSWORD
 
-uvicorn app:app --reload --port 8000     # API  → http://localhost:8000/docs
-python -m worker                          # worker (separate terminal)
+python app.py                            # API + worker → http://localhost:8000/docs
 ```
 
 Use port 8000: on macOS, port 5000 is taken by AirPlay Receiver.
@@ -120,26 +119,23 @@ SMS template placeholders: `{patient_name}`, `{first_name}`, `{last_name}`, `{ap
 
 ## Deployment (Render)
 
-`render.yaml` defines two Docker services built from the same `Dockerfile`, which is based on Microsoft's Playwright image so Chromium and its libraries are preinstalled:
-
-- **weave-api**: web service, health check `/api/v1/health`.
-- **weave-worker**: background worker (`python -m worker`) with a 1 GB disk at `/data` that keeps the Weave login session across deploys.
+`render.yaml` defines one Docker web service, **weave-api**, built from the `Dockerfile` (based on Microsoft's Playwright image, so Chromium and its libraries are preinstalled). It runs `python app.py`, which serves the API and runs the worker in the same process. Health check: `/api/v1/health`. A 1 GB disk at `/data` keeps the Weave login session across deploys.
 
 1. **Database.** Create a MongoDB Atlas database, e.g. `weave_reminders`. Allow Render's outbound IPs (or `0.0.0.0/0` with a strong password). The URI must include the database name: `mongodb+srv://user:pass@cluster/weave_reminders?retryWrites=true`.
 2. **Blueprint.** In Render, choose New → Blueprint and select this repo. When prompted, fill in:
-   - `MONGODB_URI`, in the `weave-shared` group;
+   - `MONGODB_URI`;
    - `CORS_ORIGINS`, your frontend URL(s);
-   - `WEAVE_EMAIL` and `WEAVE_PASSWORD`, on the worker.
+   - `WEAVE_EMAIL` and `WEAVE_PASSWORD`.
 
    `API_KEY` is generated automatically; copy it from the weave-api environment into your frontend's server-side config.
-3. **Deploy.** Both services start, and indexes are created automatically. `GET https://<api>/api/v1/health` should return `"database": "up", "worker": "online"`.
+3. **Deploy.** The service starts, and indexes are created automatically. `GET https://<api>/api/v1/health` should return `"database": "up", "worker": "online"`.
 4. **Seed send history (once).** Locally, with `MONGODB_URI` pointing at production: `python -m scripts.seed_sent_history` (report), then `--apply`. This marks reminders the old system already sent as `SENT` so they are never re-sent.
 5. **First login.** The worker logs in with `WEAVE_EMAIL`/`WEAVE_PASSWORD` and saves the session on the disk. If Weave asks for a verification code, the run fails with a clear error. In that case, log in once with a visible browser locally (`HEADLESS=false`) and upload that profile, or ask Weave support to disable verification for this account.
 6. **Dry run in production.** Import a CSV for an upcoming date, `POST /api/v1/runs {"mode": "DRY_RUN"}`, and check `/runs/{id}/items`: every item should be `DRY_RUN_VERIFIED`.
-7. **Enable sending.** Set `SENDING_ENABLED=true` on weave-worker (it redeploys). Start with one appointment by excluding the rest, confirm the SMS in Weave, then run whole days.
+7. **Enable sending.** Set `SENDING_ENABLED=true` on weave-api (it redeploys). Start with one appointment by excluding the rest, confirm the SMS in Weave, then run whole days.
 
 Operational notes:
 - Ideally give the worker its **own Weave user** with the softphone disabled. With a softphone-enabled user, the worker's browser registers as an extra, inactive softphone. It uses a silent fake microphone so Weave's "Microphone Access" pop-up never blocks it, and calls stay on your staff's softphone.
-- Run **one** worker instance. The MongoDB lock prevents two browsers from driving Weave, but a second instance would only sit idle.
-- Deploying the worker during a run finishes the current patient, marks the run `INTERRUPTED`, and leaves the remaining appointments `PENDING`. Queue the date again afterwards.
+- Run **one** instance of weave-api (`numInstances: 1`). The MongoDB lock prevents two browsers from driving Weave, but extra instances would only sit idle.
+- Deploying during a run finishes the current patient, marks the run `INTERRUPTED`, and leaves the remaining appointments `PENDING`. Queue the date again afterwards.
 - Check `NEEDS_REVIEW` appointments in Weave, then `mark-sent` or `requeue` them.

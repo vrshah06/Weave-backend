@@ -26,8 +26,8 @@ async def lifespan(app: FastAPI):
     database.connect()
     await database.ensure_indexes()
     
+    # The worker shares this process and its database connection; app.py is the only entry point.
     worker = Worker(driver_factory=WeaveDriver)
-    # The worker connects to the DB internally as well, which is safe.
     worker_task = asyncio.create_task(worker.run_forever())
     
     logger.info("API started (environment=%s)", config.environment)
@@ -55,4 +55,10 @@ register_error_handlers(app)
 app.include_router(api_router)
 
 if __name__ == "__main__":
-    uvicorn.run("app:app", host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8000")))
+    uvicorn.run(
+        "app:app",
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "8000")),
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
