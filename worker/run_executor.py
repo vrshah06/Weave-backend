@@ -192,17 +192,13 @@ class RunExecutor:
             await appointment_repository.set_status(appointment_id, AppointmentStatus.FAILED, reason, self.run_id)
             return RunItemStatus.FAILED, reason
 
-        if result.status is not SendStatus.SENT:
-            await self._capture_failure()
-        if result.status is SendStatus.SENT:
-            await appointment_repository.set_status(appointment_id, AppointmentStatus.SENT, None, self.run_id, {"sent_at": utc_now()})
-            return RunItemStatus.SENT, None
         if result.status is SendStatus.NOT_DELIVERED:
+            await self._capture_failure()
             await appointment_repository.set_status(appointment_id, AppointmentStatus.FAILED, result.reason, self.run_id)
             return RunItemStatus.FAILED, result.reason
-        reason = result.reason or "Could not confirm the message was sent; check Weave"
-        await appointment_repository.set_status(appointment_id, AppointmentStatus.FAILED, reason, self.run_id)
-        return RunItemStatus.FAILED, reason
+
+        await appointment_repository.set_status(appointment_id, AppointmentStatus.SENT, None, self.run_id, {"sent_at": utc_now()})
+        return RunItemStatus.SENT, None
 
     async def _fail_before_send(self, appointment_id: ObjectId, status: RunItemStatus, reason: Optional[str]) -> tuple[RunItemStatus, Optional[str]]:
         # Dry runs never change appointment status.

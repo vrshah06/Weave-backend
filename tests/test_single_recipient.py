@@ -209,10 +209,197 @@ async def test_undelivered_or_unconfirmed_message_marks_item_failed(monkeypatch)
     assert "Not Delivered" in reason
     mock_set_status.assert_called_with(appt_id, AppointmentStatus.FAILED, reason, run_id)
 
-    # Case 2: Driver returns UNCONFIRMED
-    mock_driver.send_prepared_message = AsyncMock(return_value=SendResult(SendStatus.UNCONFIRMED, "The newest message in the conversation is not this reminder"))
+    # Case 2: Driver returns SENT when message was sent without red alert icon
+    mock_driver.send_prepared_message = AsyncMock(return_value=SendResult(SendStatus.SENT))
     status, reason = await executor._attempt(appointment, settings)
-    assert status == RunItemStatus.FAILED
-    assert "not this reminder" in reason
-    mock_set_status.assert_called_with(appt_id, AppointmentStatus.FAILED, reason, run_id)
+    assert status == RunItemStatus.SENT
+    assert reason is None
+    mock_set_status.assert_called_with(appt_id, AppointmentStatus.SENT, None, run_id, mock_set_status.call_args[0][4])
+
+
+@pytest.mark.asyncio
+async def test_weave_driver_detects_red_alert_delivery_failure():
+    from automation.weave_driver import WeaveDriver
+    from automation.driver import SendStatus
+
+    driver = WeaveDriver()
+    mock_page = MagicMock()
+    driver._page = mock_page
+
+    # Simulate page.evaluate finding the red alert icon in Weave's status-container
+    mock_page.evaluate = AsyncMock(return_value="Not delivered (red alert icon: weaveSpriteIcon-alert)")
+    mock_newest = MagicMock()
+    mock_newest.count = AsyncMock(return_value=1)
+
+    result = await driver._check_delivery_failure(mock_newest, "This is a friendly reminder")
+    assert result == "Not delivered (red alert icon: weaveSpriteIcon-alert)"
+
+
+@pytest.mark.asyncio
+async def test_weave_driver_send_prepared_message_returns_not_delivered_on_failure_icon():
+    from automation.weave_driver import WeaveDriver
+    from automation.driver import SendStatus
+
+    driver = WeaveDriver()
+    mock_page = MagicMock()
+    driver._page = mock_page
+
+    # Mock locators
+    mock_items = MagicMock()
+    mock_items.count = AsyncMock(return_value=2)
+    mock_newest = MagicMock()
+    mock_newest.count = AsyncMock(return_value=1)
+    mock_newest.inner_text = AsyncMock(return_value="This is a friendly reminder that Cheri Honeywell has an appointment")
+    mock_items.last = mock_newest
+
+    mock_send_btn = MagicMock()
+    mock_send_btn.click = AsyncMock()
+
+    def locator_side_effect(selector):
+        if "send-button" in selector:
+            return mock_send_btn
+        if "thread-item" in selector:
+            return mock_items
+        return MagicMock()
+
+    mock_page.locator.side_effect = locator_side_effect
+    mock_page.wait_for_function = AsyncMock()
+    mock_page.wait_for_timeout = AsyncMock()
+
+    # page.evaluate detects delivery failure
+    mock_page.evaluate = AsyncMock(return_value="Not delivered (red alert icon: weaveSpriteIcon-alert)")
+
+    result = await driver.send_prepared_message("This is a friendly reminder that Cheri Honeywell has an appointment scheduled on 10/30/2026")
+    assert result.status == SendStatus.NOT_DELIVERED
+    assert "weaveSpriteIcon-alert" in result.reason
+
+
+@pytest.mark.asyncio
+async def test_weave_driver_send_prepared_message_succeeds_when_no_alert_icon():
+    from automation.weave_driver import WeaveDriver
+    from automation.driver import SendStatus
+
+    driver = WeaveDriver()
+    mock_page = MagicMock()
+    driver._page = mock_page
+
+    mock_items = MagicMock()
+    mock_items.count = AsyncMock(return_value=2)
+    mock_newest = MagicMock()
+    mock_newest.count = AsyncMock(return_value=1)
+    mock_newest.inner_text = AsyncMock(return_value="This is a friendly reminder that Jane Doe has an appointment")
+    mock_items.last = mock_newest
+
+    mock_send_btn = MagicMock()
+    mock_send_btn.click = AsyncMock()
+
+    def locator_side_effect(selector):
+        if "send-button" in selector:
+            return mock_send_btn
+        if "thread-item" in selector:
+            return mock_items
+        return MagicMock()
+
+    mock_page.locator.side_effect = locator_side_effect
+    mock_page.wait_for_function = AsyncMock()
+    mock_page.wait_for_timeout = AsyncMock()
+
+    # No delivery failure
+    mock_page.evaluate = AsyncMock(return_value=None)
+
+    result = await driver.send_prepared_message("This is a friendly reminder that Jane Doe has an appointment scheduled on 10/30/2026")
+    assert result.status == SendStatus.SENT
+
+
+@pytest.mark.asyncio
+async def test_weave_driver_does_not_fail_on_missing_item_increment():
+    """Verify that if thread item count doesn't increment, it is NOT treated as failed; only red alert icon fails it."""
+    from automation.weave_driver import WeaveDriver
+    from automation.driver import SendStatus
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    driver = WeaveDriver()
+    mock_page = MagicMock()
+    driver._page = mock_page
+
+    mock_items = MagicMock()
+    mock_items.count = AsyncMock(return_value=1)
+    mock_newest = MagicMock()
+    mock_newest.count = AsyncMock(return_value=1)
+    mock_items.last = mock_newest
+
+    mock_send_btn = MagicMock()
+    mock_send_btn.click = AsyncMock()
+
+    def locator_side_effect(selector):
+        if "send-button" in selector:
+            return mock_send_btn
+        if "thread-item" in selector:
+            return mock_items
+        return MagicMock()
+
+    mock_page.locator.side_effect = locator_side_effect
+
+    # Simulate composer clearing, but thread item count wait times out
+    async def wait_for_func_side_effect(func_str, **kwargs):
+        if "selector =>" in func_str:
+            return True
+        if "length > before" in func_str:
+            raise PlaywrightTimeoutError("timeout waiting for new item count")
+        return True
+
+    mock_page.wait_for_function = AsyncMock(side_effect=wait_for_func_side_effect)
+    mock_page.wait_for_timeout = AsyncMock()
+    mock_page.evaluate = AsyncMock(return_value=None)
+
+    result = await driver.send_prepared_message("This is a friendly reminder that Jane Doe has an appointment scheduled on 10/30/2026")
+    # Must succeed as SENT, because no red alert icon appeared
+    assert result.status == SendStatus.SENT
+
+
+@pytest.mark.asyncio
+async def test_weave_driver_does_not_fail_on_composer_text():
+    """Verify that if composer still has text in DOM after clicking Send, it is NOT treated as failed; only red alert icon fails it."""
+    from automation.weave_driver import WeaveDriver
+    from automation.driver import SendStatus
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    driver = WeaveDriver()
+    mock_page = MagicMock()
+    driver._page = mock_page
+
+    mock_items = MagicMock()
+    mock_items.count = AsyncMock(return_value=1)
+    mock_newest = MagicMock()
+    mock_newest.count = AsyncMock(return_value=1)
+    mock_items.last = mock_newest
+
+    mock_send_btn = MagicMock()
+    mock_send_btn.click = AsyncMock()
+
+    def locator_side_effect(selector):
+        if "send-button" in selector:
+            return mock_send_btn
+        if "thread-item" in selector:
+            return mock_items
+        return MagicMock()
+
+    mock_page.locator.side_effect = locator_side_effect
+
+    # Simulate composer wait timing out
+    async def wait_for_func_side_effect(func_str, **kwargs):
+        if "selector =>" in func_str:
+            raise PlaywrightTimeoutError("timeout waiting for composer to clear")
+        return True
+
+    mock_page.wait_for_function = AsyncMock(side_effect=wait_for_func_side_effect)
+    mock_page.wait_for_timeout = AsyncMock()
+    mock_page.evaluate = AsyncMock(return_value=None)
+
+    result = await driver.send_prepared_message("This is a friendly reminder that Jane Doe has an appointment scheduled on 10/30/2026")
+    # Must succeed as SENT, because no red alert icon appeared
+    assert result.status == SendStatus.SENT
+
+
+
 

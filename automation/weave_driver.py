@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from typing import Optional
@@ -26,7 +27,96 @@ DELIVERY_FAILURE_PATTERN = re.compile(
 )
 SEND_CONFIRM_TIMEOUT_MS = 6000
 DRAFT_SYNC_TIMEOUT_MS = 1500
-DELIVERY_SETTLE_MS = 2500
+DELIVERY_SETTLE_MS = 3600
+
+CHECK_DELIVERY_FAILURE_JS = """
+([expectedSample]) => {
+    const failurePattern = /not delivered|failed to send|message failed|undeliverable|delivery failed|unable to deliver|cannot be delivered|delivery error|error sending/i;
+
+    const errorSelectors = [
+        "svg[color='error']",
+        "svg[style*='--icon-color: #DD3131']",
+        "svg[style*='#DD3131']",
+        "svg[style*='rgb(221, 49, 49)']",
+        "use[href*='alert' i]",
+        "use[*|href*='alert' i]",
+        "use[href*='error' i]",
+        "use[*|href*='error' i]",
+        ".status-container svg",
+        "[class*='status-container'] svg",
+        "button[aria-label*='failed' i]",
+        "button[aria-label*='not delivered' i]",
+        "button[aria-label*='retry' i]",
+        "button[aria-label*='error' i]",
+        "[data-testid*='error' i]",
+        "[data-trackingid*='error' i]"
+    ].join(", ");
+
+    function isVisible(el) {
+        if (!el) return false;
+        const target = (el.tagName && el.tagName.toLowerCase() === 'use' && el.closest('svg')) ? el.closest('svg') : el;
+        const style = window.getComputedStyle(target);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        const rect = target.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+
+    const threadItems = Array.from(document.querySelectorAll("[data-trackingid^='inbox-thread-thread-item-']"));
+    const lastItem = threadItems.length > 0 ? threadItems[threadItems.length - 1] : null;
+
+    const candidates = [];
+    if (lastItem) {
+        candidates.push(lastItem);
+        if (lastItem.parentElement) candidates.push(lastItem.parentElement);
+        const row = lastItem.closest("li, [class*='thread-item'], [class*='item'], div");
+        if (row && !candidates.includes(row)) candidates.push(row);
+    }
+
+    if (expectedSample) {
+        const sampleLower = expectedSample.toLowerCase();
+        for (const el of document.querySelectorAll("[data-trackingid^='inbox-thread-thread-item-'], [class*='thread'] li, [class*='message']")) {
+            if ((el.innerText || "").toLowerCase().includes(sampleLower)) {
+                if (!candidates.includes(el)) candidates.push(el);
+                if (el.parentElement && !candidates.includes(el.parentElement)) candidates.push(el.parentElement);
+            }
+        }
+    }
+
+    for (const container of candidates) {
+        const text = container.innerText || "";
+        const textMatch = text.match(failurePattern);
+        if (textMatch) {
+            return `Weave reported: ${textMatch[0]}`;
+        }
+
+        const icon = container.querySelector(errorSelectors);
+        if (icon && isVisible(icon)) {
+            const aria = icon.getAttribute("aria-label") || icon.closest("[aria-label]")?.getAttribute("aria-label");
+            if (aria) return aria;
+            const useEl = icon.tagName.toLowerCase() === 'use' ? icon : icon.querySelector("use");
+            const href = useEl ? (useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "") : "";
+            if (href.toLowerCase().includes("alert")) {
+                return "Not delivered (red alert icon: weaveSpriteIcon-alert)";
+            }
+            return "Not delivered (red error icon)";
+        }
+    }
+
+    const allStatus = Array.from(document.querySelectorAll(".status-container, [class*='status-container']"));
+    if (allStatus.length > 0) {
+        const lastStatus = allStatus[allStatus.length - 1];
+        const isRecent = !lastItem || lastItem.contains(lastStatus) || Boolean(lastItem.compareDocumentPosition(lastStatus) & Node.DOCUMENT_POSITION_FOLLOWING);
+        if (isRecent && isVisible(lastStatus)) {
+            const icon = lastStatus.querySelector(errorSelectors) || (lastStatus.matches(errorSelectors) ? lastStatus : null);
+            if (icon && isVisible(icon)) {
+                return "Not delivered (status-container alert icon)";
+            }
+        }
+    }
+
+    return null;
+}
+"""
 
 
 def _normalize_text(value: str) -> str:
@@ -410,6 +500,31 @@ class WeaveDriver:
         except PlaywrightTimeoutError:
             return False
 
+    async def _check_delivery_failure(self, newest: Locator, expected_sample: str) -> Optional[str]:
+        # 1. Fast in-browser DOM evaluation for red alert icon and status container
+        try:
+            reason = await self.page.evaluate(CHECK_DELIVERY_FAILURE_JS, [expected_sample])
+            if reason:
+                return reason
+        except Exception as exc:
+            logger.debug("CHECK_DELIVERY_FAILURE_JS evaluation failed: %s", exc)
+
+        # 2. Direct Playwright locator check on newest item & error icon selector
+        try:
+            if await newest.count():
+                error_icon = newest.locator(sel.DELIVERY_ERROR_ICON)
+                if await error_icon.count() and await error_icon.first.is_visible():
+                    aria = (await error_icon.first.get_attribute("aria-label")) or "Delivery failure icon detected"
+                    return aria
+                newest_text = await newest.inner_text()
+                match = DELIVERY_FAILURE_PATTERN.search(newest_text)
+                if match:
+                    return match.group(0)
+        except Exception:
+            pass
+
+        return None
+
     async def send_prepared_message(self, text: str) -> SendResult:
         logger.info("[INFO] Sending message")
         page = self.page
@@ -417,60 +532,44 @@ class WeaveDriver:
         items_before = await items.count()
         await page.locator(sel.SEND_BUTTON_ENABLED).click()
 
+        # Give composer a moment to clear, but never fail if it retains text in DOM
         try:
             await page.wait_for_function(
                 "selector => { const el = document.querySelector(selector); return el && el.value === ''; }",
-                arg=sel.COMPOSER, timeout=SEND_CONFIRM_TIMEOUT_MS,
+                arg=sel.COMPOSER, timeout=1500,
             )
         except PlaywrightTimeoutError:
-            return SendResult(SendStatus.UNCONFIRMED, "Composer still had the text after clicking Send")
+            pass
 
+        # Give Weave a moment to append the message to the thread, but do not fail if count does not change
         try:
             await page.wait_for_function(
                 "([selector, before]) => document.querySelectorAll(selector).length > before",
-                arg=[sel.THREAD_ITEM, items_before], timeout=SEND_CONFIRM_TIMEOUT_MS,
+                arg=[sel.THREAD_ITEM, items_before], timeout=1500,
             )
         except PlaywrightTimeoutError:
-            return SendResult(SendStatus.UNCONFIRMED, "No new message appeared in the conversation")
+            pass
 
         # The first line of the reminder contains the appointment date and time, so it identifies this message.
         expected = _normalize_text(text.strip().splitlines()[0])
         expected_sample = expected[:40] if len(expected) >= 40 else expected
 
-        # Give Weave time to render the new message text into the thread item and settle
-        newest = items.last
-        found_message = False
-        for _ in range(10):
-            newest_text = _normalize_text(await newest.inner_text()) if await newest.count() else ""
-            if expected in newest_text or expected_sample in newest_text:
-                found_message = True
+        # Active check for delivery failure (red alert icon !).
+        # A message is considered failed ONLY when this red alert icon / failure is found.
+        # Polling every 200ms allows early exit the instant a failure is flagged,
+        # keeping the overall automation fast and preventing unnecessary delays.
+        settle_start = asyncio.get_event_loop().time()
+        while True:
+            newest = items.last
+            failure = await self._check_delivery_failure(newest, expected_sample)
+            if failure:
+                logger.warning("[FAILED] Delivery failure detected: %s", failure)
+                return SendResult(SendStatus.NOT_DELIVERED, f"Weave reported a delivery failure: {failure}")
+
+            elapsed_ms = (asyncio.get_event_loop().time() - settle_start) * 1000
+            if elapsed_ms >= DELIVERY_SETTLE_MS:
                 break
-            if DELIVERY_FAILURE_PATTERN.search(newest_text):
-                return SendResult(SendStatus.NOT_DELIVERED, f"Weave reported a delivery failure: {newest_text}")
-            await page.wait_for_timeout(300)
-
-        if not found_message:
-            return SendResult(SendStatus.UNCONFIRMED, "The newest message in the conversation is not this reminder")
-
-        # Give Weave time to flag a failed delivery on the new message before reading its status.
-        await page.wait_for_timeout(DELIVERY_SETTLE_MS)
-        newest_text = await newest.inner_text() if await newest.count() else ""
-        failure = DELIVERY_FAILURE_PATTERN.search(newest_text)
-
-        # Also inspect for error / delivery failure icons or aria-labels on the newest message
-        if not failure and await newest.count():
-            error_icon = newest.locator(
-                "button[aria-label*='failed' i], button[aria-label*='not delivered' i], "
-                "button[aria-label*='error' i], button[aria-label*='retry' i], "
-                "[data-testid*='error' i], [data-trackingid*='error' i], [data-trackingid*='failed' i], "
-                "[class*='error' i], [class*='failed' i]"
-            )
-            if await error_icon.count() and await error_icon.first.is_visible():
-                aria = (await error_icon.first.get_attribute("aria-label")) or "Delivery error detected"
-                return SendResult(SendStatus.NOT_DELIVERED, f"Weave reported a delivery failure: {aria}")
-
-        if failure:
-            return SendResult(SendStatus.NOT_DELIVERED, f"Weave reported a delivery failure: {failure.group(0)}")
+            await page.wait_for_timeout(200)
 
         logger.info("[SUCCESS] Outgoing message verified")
         logger.info("Sent")

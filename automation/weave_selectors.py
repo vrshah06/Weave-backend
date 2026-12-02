@@ -38,5 +38,18 @@ SEND_BUTTON = "[data-trackingid='inbox-thread-send-button']"
 SEND_BUTTON_ENABLED = "[data-trackingid='inbox-thread-send-button'][aria-disabled='false']"
 THREAD_ITEM = "[data-trackingid^='inbox-thread-thread-item-']"
 
+# Delivery failure indicators in Weave thread (alert SVG icon, status-container, error color)
+DELIVERY_ERROR_ICON = (
+    "svg[color='error'], "
+    "svg[style*='--icon-color: #DD3131'], "
+    "svg[style*='#DD3131'], "
+    "svg use[href*='alert' i], "
+    "svg use[*|href*='alert' i], "
+    ".status-container svg, "
+    "[class*='status-container'] svg, "
+    "use[href*='alert-invert' i], "
+    "use[*|href*='alert-invert' i]"
+)
+
 # Weave autosaves composer text as a draft (PUT) and deletes it when the composer is emptied (DELETE).
 DRAFT_API_PATH = "/sms/draft/v1/draft"
