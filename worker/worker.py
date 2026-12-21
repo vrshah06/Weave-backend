@@ -1,12 +1,10 @@
 import asyncio
 import logging
-import signal
 import socket
 import uuid
 from typing import Callable
 
 from automation.driver import MessagingDriver
-from core import database
 from core.config import AppConfig, config
 from repositories import run_repository, worker_lock_repository
 from worker.recovery import recover_interrupted_work
@@ -24,21 +22,23 @@ class Worker:
         self.recovered = False
 
     async def run_forever(self) -> None:
-        database.connect()
-        await database.ensure_indexes()
-        self._install_signal_handlers()
+        # Runs inside the API process (app.py), which owns the database connection and signal handling.
         logger.info("Worker %s started (sending_enabled=%s)", self.worker_id, self.settings.sending_enabled)
         try:
             while not self.shutdown.is_set():
-                if not await self.hold_lock():
-                    logger.info("Another worker holds the browser lock; waiting")
-                    await self._wait(self.settings.worker_poll_interval_seconds)
-                    continue
-                if not await self.run_next():
+                try:
+                    if not await self.hold_lock():
+                        logger.info("Another worker holds the browser lock; waiting")
+                        await self._wait(self.settings.worker_poll_interval_seconds)
+                        continue
+                    if not await self.run_next():
+                        await self._wait(self.settings.worker_poll_interval_seconds)
+                except Exception:
+                    # Keep the worker alive (e.g. a brief MongoDB outage) instead of dying while the API stays up.
+                    logger.exception("Worker loop error; retrying")
                     await self._wait(self.settings.worker_poll_interval_seconds)
         finally:
             await worker_lock_repository.release(self.worker_id)
-            await database.close()
             logger.info("Worker %s stopped", self.worker_id)
 
     async def hold_lock(self) -> bool:
@@ -83,14 +83,6 @@ class Worker:
             await asyncio.wait_for(self.shutdown.wait(), timeout=seconds)
         except asyncio.TimeoutError:
             pass
-
-    def _install_signal_handlers(self) -> None:
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                loop.add_signal_handler(sig, self._request_shutdown)
-            except NotImplementedError:
-                pass
 
     def _request_shutdown(self) -> None:
         logger.info("Shutdown requested; finishing the current patient first")

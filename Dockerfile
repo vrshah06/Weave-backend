@@ -11,5 +11,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# API by default; the worker service overrides the command with: python -m worker
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]
+# One process: the API plus the in-process worker that drives Weave.
+CMD ["python", "app.py"]
